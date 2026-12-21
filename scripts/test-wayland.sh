@@ -27,7 +27,8 @@ chmod 700 "$tmp/runtime"
 runuser -u clipboard-ci -- env XDG_RUNTIME_DIR="$tmp/runtime" WLR_BACKENDS=headless \
   WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1 \
   timeout 50s dbus-run-session -- bash -euc '
-    sway --unsupported-gpu -c /dev/null > "$XDG_RUNTIME_DIR/sway.log" 2>&1 &
+    printf "%s\n" "xwayland disable" > "$XDG_RUNTIME_DIR/sway.conf"
+    sway --unsupported-gpu -c "$XDG_RUNTIME_DIR/sway.conf" > "$XDG_RUNTIME_DIR/sway.log" 2>&1 &
     compositor=$!
     trap "kill $compositor 2>/dev/null || true; cat \"$XDG_RUNTIME_DIR/sway.log\"" EXIT
     for _ in $(seq 1 100); do
@@ -40,6 +41,6 @@ runuser -u clipboard-ci -- env XDG_RUNTIME_DIR="$tmp/runtime" WLR_BACKENDS=headl
       sleep .1
     done
     test -n "${WAYLAND_DISPLAY:-}"
-    wl-copy --type text/plain;charset=utf-8 "Initial Wayland clipboard"
+    printf "%s" "Initial Wayland clipboard" | wl-copy --type text/plain;charset=utf-8
     timeout 25s ./check-wayland
   '
