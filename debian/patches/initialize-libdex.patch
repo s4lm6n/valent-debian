@@ -1,0 +1,18 @@
+--- a/src/main.c
++++ b/src/main.c
+@@ -3,6 +3,7 @@
+
+ #include "config.h"
+
++#include <libdex.h>
+ #include <glib/gi18n.h>
+ #ifdef HAVE_GTK4
+ #include <gtk/gtk.h>
+@@ -51,6 +52,7 @@
+   textdomain (GETTEXT_PACKAGE);
+
+   /* Initialize Valent */
++  dex_init ();
+   valent_debug_init ();
+   valent_plugin_init ();
+

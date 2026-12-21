@@ -33,7 +33,7 @@ if [[ "$version" != "1.0.0.alpha.50" ]]; then
   exit 1
 fi
 upversion="1.0.0~alpha.50+git${date}.${sha:0:12}"
-debversion="$upversion-1~mobian1"
+debversion="$upversion-1~mobian2"
 
 {
   echo "Valent revision: $sha"
