@@ -1,0 +1,651 @@
+Description: Add native ext-data-control clipboard adapter
+Bug: https://github.com/andyholmes/valent/issues/624
+Forwarded: no
+--- a/meson.options
++++ b/meson.options
+@@ -224,3 +224,8 @@
+         value: true,
+ )
+ 
++option('plugin_wayland',
++  description: 'Enable Wayland ext-data-control clipboard support',
++         type: 'boolean',
++        value: true,
++)
+--- a/src/plugins/meson.build
++++ b/src/plugins/meson.build
+@@ -45,6 +45,7 @@
+   'sms',
+   'systemvolume',
+   'telephony',
++  'wayland',
+   'xdp',
+ ]
+ 
+--- /dev/null
++++ b/src/plugins/wayland/meson.build
+@@ -0,0 +1,27 @@
++# SPDX-License-Identifier: GPL-3.0-or-later
++wayland_client = dependency('wayland-client')
++wayland_protocols = dependency('wayland-protocols')
++wayland_scanner = find_program('wayland-scanner')
++ext_xml = wayland_protocols.get_variable(pkgconfig: 'pkgdatadir') / 'staging/ext-data-control/ext-data-control-v1.xml'
++
++ext_header = custom_target('ext-data-control-client-header',
++  input: ext_xml,
++  output: 'ext-data-control-client-protocol.h',
++  command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
++)
++ext_code = custom_target('ext-data-control-private-code',
++  input: ext_xml,
++  output: 'ext-data-control-protocol.c',
++  command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
++)
++wayland_resources = gnome.compile_resources('wayland-resources',
++  'wayland.gresource.xml',
++  c_name: 'wayland',
++)
++plugin_wayland = static_library('plugin-wayland',
++  ['valent-wayland-clipboard.c', ext_header, ext_code, wayland_resources],
++  dependencies: [libvalent_dep, wayland_client, gio_unix_dep],
++  c_args: plugins_c_args + release_args,
++  gnu_symbol_visibility: 'hidden',
++)
++plugins_static += [plugin_wayland]
+--- /dev/null
++++ b/src/plugins/wayland/valent-wayland-clipboard.c
+@@ -0,0 +1,574 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#define G_LOG_DOMAIN "valent-wayland-clipboard"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <pthread.h>
++#include <signal.h>
++#include <string.h>
++#include <unistd.h>
++#include <glib-unix.h>
++#include <wayland-client.h>
++#include <libpeas.h>
++#include <valent.h>
++#include "ext-data-control-client-protocol.h"
++
++#define MAX_CLIPBOARD (4 * 1024 * 1024)
++#define TRANSFER_TIMEOUT (5 * G_TIME_SPAN_SECOND)
++
++#define VALENT_TYPE_WAYLAND_CLIPBOARD (valent_wayland_clipboard_get_type ())
++G_DECLARE_FINAL_TYPE (ValentWaylandClipboard, valent_wayland_clipboard,
++                      VALENT, WAYLAND_CLIPBOARD, ValentClipboardAdapter)
++
++typedef struct {
++  struct ext_data_control_offer_v1 *proxy;
++  GPtrArray *types;
++} Offer;
++
++typedef struct {
++  int fd;
++  GBytes *bytes; /* NULL for a read */
++} Transfer;
++
++struct _ValentWaylandClipboard {
++  ValentClipboardAdapter parent_instance;
++  struct wl_display *display;
++  struct wl_registry *registry;
++  struct wl_seat *seat;
++  struct ext_data_control_manager_v1 *manager;
++  struct ext_data_control_device_v1 *device;
++  uint32_t seat_name, manager_name;
++  Offer *pending, *selection;
++  GHashTable *sources; /* protocol source -> immutable bytes */
++  guint read_watch, write_watch;
++  gboolean ready, lost;
++};
++
++G_DEFINE_FINAL_TYPE (ValentWaylandClipboard, valent_wayland_clipboard,
++                     VALENT_TYPE_CLIPBOARD_ADAPTER)
++
++static void disconnect_display (ValentWaylandClipboard *self);
++
++static void
++transfer_free (Transfer *t)
++{
++  if (t->fd >= 0)
++    close (t->fd);
++  g_clear_pointer (&t->bytes, g_bytes_unref);
++  g_free (t);
++}
++
++/* FD transfers run off the compositor and application event loops.
++ * Limit size/time, honour cancellation, and close every pipe end. */
++static void
++transfer_worker (GTask *task, gpointer source_object, gpointer task_data,
++                 GCancellable *cancellable)
++{
++  Transfer *t = task_data;
++  g_autoptr (GByteArray) result = g_byte_array_new ();
++  g_autoptr (GError) error = NULL;
++  const guint8 *data = NULL;
++  gsize size = 0, offset = 0;
++  gint64 deadline = g_get_monotonic_time () + TRANSFER_TIMEOUT;
++  sigset_t sigpipe, oldmask;
++  gboolean write_mode = t->bytes != NULL;
++  gboolean blocked = FALSE;
++
++  if (!g_unix_set_fd_nonblocking (t->fd, TRUE, &error))
++    goto failed;
++  if (write_mode)
++    {
++      data = g_bytes_get_data (t->bytes, &size);
++      sigemptyset (&sigpipe);
++      sigaddset (&sigpipe, SIGPIPE);
++      if (pthread_sigmask (SIG_BLOCK, &sigpipe, &oldmask) != 0)
++        {
++          g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                               "Failed to block SIGPIPE");
++          goto failed;
++        }
++      blocked = TRUE;
++    }
++
++  while (!write_mode || offset < size)
++    {
++      struct pollfd pfd = {t->fd, write_mode ? POLLOUT : POLLIN, 0};
++      guint8 buffer[8192];
++      ssize_t n;
++
++      if (g_cancellable_set_error_if_cancelled (cancellable, &error))
++        goto failed;
++      if (g_get_monotonic_time () >= deadline)
++        {
++          g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
++                               "Wayland clipboard transfer timed out");
++          goto failed;
++        }
++      int ready = poll (&pfd, 1, 100);
++      if (ready < 0 && errno == EINTR)
++        continue;
++      if (ready < 0)
++        goto io_error;
++      if (ready == 0)
++        continue;
++
++      n = write_mode ? write (t->fd, data + offset, size - offset)
++                     : read (t->fd, buffer, sizeof buffer);
++      if (n < 0 && (errno == EAGAIN || errno == EINTR))
++        continue;
++      if (n < 0)
++        goto io_error;
++      if (write_mode)
++        {
++          if (n == 0)
++            {
++              g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                                   "Short clipboard write");
++              goto failed;
++            }
++          offset += n;
++        }
++      else
++        {
++          if (n == 0)
++            break;
++          if (result->len + (gsize)n > MAX_CLIPBOARD)
++            {
++              g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
++                                   "Clipboard exceeds 4 MiB");
++              goto failed;
++            }
++          g_byte_array_append (result, buffer, n);
++        }
++    }
++
++  close (t->fd);
++  t->fd = -1;
++  if (write_mode)
++    g_task_return_boolean (task, TRUE);
++  else
++    g_task_return_pointer (task, g_byte_array_free_to_bytes (g_steal_pointer (&result)),
++                           (GDestroyNotify)g_bytes_unref);
++  goto done;
++
++io_error:
++  g_set_error (&error, G_IO_ERROR, g_io_error_from_errno (errno),
++               "Clipboard I/O: %s", g_strerror (errno));
++failed:
++  close (t->fd);
++  t->fd = -1;
++  g_task_return_error (task, g_steal_pointer (&error));
++done:
++  if (blocked)
++    {
++      struct timespec zero = {0, 0};
++      if (!sigismember (&oldmask, SIGPIPE))
++        while (sigtimedwait (&sigpipe, NULL, &zero) < 0 && errno == EINTR)
++          ;
++      pthread_sigmask (SIG_SETMASK, &oldmask, NULL);
++    }
++}
++
++static void
++offer_free (Offer *offer)
++{
++  if (offer == NULL)
++    return;
++  ext_data_control_offer_v1_destroy (offer->proxy);
++  g_ptr_array_unref (offer->types);
++  g_free (offer);
++}
++
++static void
++offer_type (void *data, struct ext_data_control_offer_v1 *proxy,
++            const char *mimetype)
++{
++  Offer *offer = data;
++  if (offer->types->len < 256)
++    g_ptr_array_add (offer->types, g_strdup (mimetype));
++}
++
++static const struct ext_data_control_offer_v1_listener offer_listener = {
++  .offer = offer_type,
++};
++
++static void
++device_offer (void *data, struct ext_data_control_device_v1 *device,
++              struct ext_data_control_offer_v1 *proxy)
++{
++  ValentWaylandClipboard *self = data;
++  g_clear_pointer (&self->pending, offer_free);
++  self->pending = g_new0 (Offer, 1);
++  self->pending->proxy = proxy;
++  self->pending->types = g_ptr_array_new_with_free_func (g_free);
++  ext_data_control_offer_v1_add_listener (proxy, &offer_listener, self->pending);
++}
++
++static void
++device_selection (void *data, struct ext_data_control_device_v1 *device,
++                  struct ext_data_control_offer_v1 *proxy)
++{
++  ValentWaylandClipboard *self = data;
++  g_clear_pointer (&self->selection, offer_free);
++  if (proxy != NULL && self->pending != NULL && self->pending->proxy == proxy)
++    self->selection = g_steal_pointer (&self->pending);
++  else if (proxy != NULL)
++    ext_data_control_offer_v1_destroy (proxy);
++  valent_clipboard_adapter_changed (VALENT_CLIPBOARD_ADAPTER (self));
++}
++
++static void
++device_primary (void *data, struct ext_data_control_device_v1 *device,
++                struct ext_data_control_offer_v1 *proxy)
++{
++  ValentWaylandClipboard *self = data;
++  /* Never monitor or replace the primary (middle-click) selection. */
++  if (proxy == NULL)
++    return;
++  if (self->pending != NULL && self->pending->proxy == proxy)
++    g_clear_pointer (&self->pending, offer_free);
++  else
++    ext_data_control_offer_v1_destroy (proxy);
++}
++
++static void
++device_finished (void *data, struct ext_data_control_device_v1 *device)
++{
++  ValentWaylandClipboard *self = data;
++  self->lost = TRUE;
++}
++
++static const struct ext_data_control_device_v1_listener device_listener = {
++  .data_offer = device_offer,
++  .selection = device_selection,
++  .finished = device_finished,
++  .primary_selection = device_primary,
++};
++
++static void
++source_send (void *data, struct ext_data_control_source_v1 *source,
++             const char *mimetype, int32_t fd)
++{
++  ValentWaylandClipboard *self = data;
++  GBytes *bytes = g_hash_table_lookup (self->sources, source);
++  g_autoptr (GCancellable) cancel = NULL;
++  g_autoptr (GTask) task = NULL;
++
++  if (bytes == NULL)
++    {
++      close (fd);
++      return;
++    }
++  Transfer *t = g_new0 (Transfer, 1);
++  t->fd = fd;
++  t->bytes = g_bytes_ref (bytes);
++  cancel = valent_object_ref_cancellable (VALENT_OBJECT (self));
++  task = g_task_new (NULL, cancel, NULL, NULL);
++  g_task_set_task_data (task, t, (GDestroyNotify)transfer_free);
++  g_task_run_in_thread (task, transfer_worker);
++}
++
++static void
++source_cancelled (void *data, struct ext_data_control_source_v1 *source)
++{
++  ValentWaylandClipboard *self = data;
++  g_hash_table_remove (self->sources, source);
++  ext_data_control_source_v1_destroy (source);
++}
++
++static const struct ext_data_control_source_v1_listener source_listener = {
++  .send = source_send,
++  .cancelled = source_cancelled,
++};
++
++static void
++seat_capabilities (void *data, struct wl_seat *seat, uint32_t caps)
++{
++}
++
++static void
++seat_name (void *data, struct wl_seat *seat, const char *name)
++{
++}
++
++static const struct wl_seat_listener seat_listener = {
++  .capabilities = seat_capabilities,
++  .name = seat_name,
++};
++
++static void
++registry_global (void *data, struct wl_registry *registry, uint32_t name,
++                 const char *interface, uint32_t version)
++{
++  ValentWaylandClipboard *self = data;
++  if (self->seat == NULL && g_str_equal (interface, wl_seat_interface.name))
++    {
++      self->seat = wl_registry_bind (registry, name, &wl_seat_interface, 1);
++      self->seat_name = name;
++      wl_seat_add_listener (self->seat, &seat_listener, self);
++    }
++  else if (self->manager == NULL &&
++           g_str_equal (interface, ext_data_control_manager_v1_interface.name))
++    {
++      self->manager = wl_registry_bind (registry, name,
++                                       &ext_data_control_manager_v1_interface, 1);
++      self->manager_name = name;
++    }
++}
++
++static void
++registry_remove (void *data, struct wl_registry *registry, uint32_t name)
++{
++  ValentWaylandClipboard *self = data;
++  if (name == self->seat_name || name == self->manager_name)
++    self->lost = TRUE;
++}
++
++static const struct wl_registry_listener registry_listener = {
++  .global = registry_global,
++  .global_remove = registry_remove,
++};
++
++static gboolean
++flush_ready (gint fd, GIOCondition condition, gpointer data)
++{
++  ValentWaylandClipboard *self = data;
++  int ret = -1;
++  if (!(condition & (G_IO_ERR | G_IO_HUP | G_IO_NVAL)))
++    {
++      ret = wl_display_flush (self->display);
++      if (ret < 0 && errno == EAGAIN)
++        return G_SOURCE_CONTINUE;
++    }
++  self->write_watch = 0;
++  if (ret < 0 || wl_display_get_error (self->display))
++    disconnect_display (self);
++  return G_SOURCE_REMOVE;
++}
++
++static gboolean
++flush_display (ValentWaylandClipboard *self)
++{
++  if (wl_display_flush (self->display) >= 0)
++    return TRUE;
++  if (errno != EAGAIN)
++    return FALSE;
++  if (self->write_watch == 0)
++    self->write_watch = g_unix_fd_add (wl_display_get_fd (self->display),
++                                      G_IO_OUT | G_IO_ERR | G_IO_HUP,
++                                      flush_ready, self);
++  return TRUE;
++}
++
++static gboolean
++dispatch_ready (gint fd, GIOCondition condition, gpointer data)
++{
++  ValentWaylandClipboard *self = data;
++  if (!(condition & (G_IO_ERR | G_IO_HUP | G_IO_NVAL)) &&
++      wl_display_dispatch (self->display) >= 0 && !self->lost &&
++      flush_display (self))
++    return G_SOURCE_CONTINUE;
++
++  self->read_watch = 0;
++  disconnect_display (self);
++  return G_SOURCE_REMOVE;
++}
++
++static void
++disconnect_display (ValentWaylandClipboard *self)
++{
++  GHashTableIter iter;
++  gpointer key;
++
++  self->ready = FALSE;
++  if (self->read_watch)
++    g_clear_handle_id (&self->read_watch, g_source_remove);
++  if (self->write_watch)
++    g_clear_handle_id (&self->write_watch, g_source_remove);
++  g_clear_pointer (&self->pending, offer_free);
++  g_clear_pointer (&self->selection, offer_free);
++  g_hash_table_iter_init (&iter, self->sources);
++  while (g_hash_table_iter_next (&iter, &key, NULL))
++    ext_data_control_source_v1_destroy (key);
++  g_hash_table_remove_all (self->sources);
++  g_clear_pointer (&self->device, ext_data_control_device_v1_destroy);
++  g_clear_pointer (&self->manager, ext_data_control_manager_v1_destroy);
++  g_clear_pointer (&self->seat, wl_seat_destroy);
++  g_clear_pointer (&self->registry, wl_registry_destroy);
++  g_clear_pointer (&self->display, wl_display_disconnect);
++  valent_extension_plugin_state_changed (VALENT_EXTENSION (self),
++                                         VALENT_PLUGIN_STATE_INACTIVE, NULL);
++}
++
++static GStrv
++get_mimetypes (ValentClipboardAdapter *adapter)
++{
++  ValentWaylandClipboard *self = VALENT_WAYLAND_CLIPBOARD (adapter);
++  if (!self->ready || self->selection == NULL)
++    return NULL;
++  GStrv ret = g_new0 (char *, self->selection->types->len + 1);
++  for (guint i = 0; i < self->selection->types->len; i++)
++    ret[i] = g_strdup (g_ptr_array_index (self->selection->types, i));
++  return ret;
++}
++
++static void
++read_bytes (ValentClipboardAdapter *adapter, const char *mimetype,
++            GCancellable *cancel, GAsyncReadyCallback callback, gpointer user_data)
++{
++  ValentWaylandClipboard *self = VALENT_WAYLAND_CLIPBOARD (adapter);
++  g_autoptr (GTask) task = g_task_new (adapter, cancel, callback, user_data);
++  g_autoptr (GError) error = NULL;
++  int fds[2];
++
++  if (g_task_return_error_if_cancelled (task))
++    return;
++  if (!self->ready || self->selection == NULL ||
++      !g_ptr_array_find_with_equal_func (self->selection->types, mimetype,
++                                         g_str_equal, NULL))
++    {
++      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
++                               "Wayland clipboard format not available");
++      return;
++    }
++  if (!g_unix_open_pipe (fds, FD_CLOEXEC, &error))
++    {
++      g_task_return_error (task, g_steal_pointer (&error));
++      return;
++    }
++  ext_data_control_offer_v1_receive (self->selection->proxy, mimetype, fds[1]);
++  close (fds[1]);
++  if (!flush_display (self))
++    {
++      close (fds[0]);
++      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
++                               "Wayland clipboard connection failed");
++      return;
++    }
++  Transfer *t = g_new0 (Transfer, 1);
++  t->fd = fds[0];
++  g_task_set_task_data (task, t, (GDestroyNotify)transfer_free);
++  g_task_run_in_thread (task, transfer_worker);
++}
++
++static void
++write_bytes (ValentClipboardAdapter *adapter, const char *mimetype,
++             GBytes *bytes, GCancellable *cancel, GAsyncReadyCallback callback,
++             gpointer user_data)
++{
++  ValentWaylandClipboard *self = VALENT_WAYLAND_CLIPBOARD (adapter);
++  g_autoptr (GTask) task = g_task_new (adapter, cancel, callback, user_data);
++  struct ext_data_control_source_v1 *source = NULL;
++  if (g_task_return_error_if_cancelled (task))
++    return;
++  if (!self->ready || (bytes != NULL && g_bytes_get_size (bytes) > MAX_CLIPBOARD))
++    {
++      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
++                               "Wayland clipboard unavailable or data too large");
++      return;
++    }
++  if (bytes != NULL)
++    {
++      GBytes *payload = g_bytes_ref (bytes);
++      source = ext_data_control_manager_v1_create_data_source (self->manager);
++      ext_data_control_source_v1_add_listener (source, &source_listener, self);
++      ext_data_control_source_v1_offer (source, mimetype);
++      /* Valent's text writer includes a trailing NUL; Wayland text does not. */
++      if (g_str_equal (mimetype, "text/plain;charset=utf-8"))
++        {
++          gsize len;
++          const char *str = g_bytes_get_data (bytes, &len);
++          if (len && str[len - 1] == '\0')
++            {
++              g_bytes_unref (payload);
++              payload = g_bytes_new_from_bytes (bytes, 0, len - 1);
++            }
++          ext_data_control_source_v1_offer (source, "text/plain");
++          ext_data_control_source_v1_offer (source, "UTF8_STRING");
++        }
++      g_hash_table_insert (self->sources, source, payload);
++    }
++  ext_data_control_device_v1_set_selection (self->device, source);
++  if (!flush_display (self))
++    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
++                             "Wayland clipboard connection failed");
++  else
++    g_task_return_boolean (task, TRUE);
++}
++
++static void
++constructed (GObject *object)
++{
++  ValentWaylandClipboard *self = VALENT_WAYLAND_CLIPBOARD (object);
++  G_OBJECT_CLASS (valent_wayland_clipboard_parent_class)->constructed (object);
++
++  if (g_getenv ("WAYLAND_DISPLAY") == NULL || g_getenv ("WAYLAND_SOCKET") != NULL)
++    goto unavailable;
++  self->display = wl_display_connect (NULL);
++  if (self->display == NULL)
++    goto unavailable;
++  self->registry = wl_display_get_registry (self->display);
++  wl_registry_add_listener (self->registry, &registry_listener, self);
++  if (wl_display_roundtrip (self->display) < 0 || self->lost ||
++      self->seat == NULL || self->manager == NULL)
++    goto unavailable;
++  self->device = ext_data_control_manager_v1_get_data_device (self->manager, self->seat);
++  ext_data_control_device_v1_add_listener (self->device, &device_listener, self);
++  if (wl_display_roundtrip (self->display) < 0 || self->lost)
++    goto unavailable;
++  self->ready = TRUE;
++  self->read_watch = g_unix_fd_add (wl_display_get_fd (self->display),
++                                   G_IO_IN | G_IO_ERR | G_IO_HUP,
++                                   dispatch_ready, self);
++  valent_extension_plugin_state_changed (VALENT_EXTENSION (self),
++                                         VALENT_PLUGIN_STATE_ACTIVE, NULL);
++  g_debug ("Using Wayland ext-data-control clipboard");
++  return;
++
++unavailable:
++  disconnect_display (self);
++}
++
++static void
++destroy (ValentObject *object)
++{
++  disconnect_display (VALENT_WAYLAND_CLIPBOARD (object));
++  VALENT_OBJECT_CLASS (valent_wayland_clipboard_parent_class)->destroy (object);
++}
++
++static void
++finalize (GObject *object)
++{
++  ValentWaylandClipboard *self = VALENT_WAYLAND_CLIPBOARD (object);
++  g_clear_pointer (&self->sources, g_hash_table_unref);
++  G_OBJECT_CLASS (valent_wayland_clipboard_parent_class)->finalize (object);
++}
++
++static void
++valent_wayland_clipboard_class_init (ValentWaylandClipboardClass *klass)
++{
++  GObjectClass *object_class = G_OBJECT_CLASS (klass);
++  ValentObjectClass *vobject_class = VALENT_OBJECT_CLASS (klass);
++  ValentClipboardAdapterClass *adapter_class = VALENT_CLIPBOARD_ADAPTER_CLASS (klass);
++  object_class->constructed = constructed;
++  object_class->finalize = finalize;
++  vobject_class->destroy = destroy;
++  adapter_class->get_mimetypes = get_mimetypes;
++  adapter_class->read_bytes = read_bytes;
++  adapter_class->write_bytes = write_bytes;
++}
++
++static void
++valent_wayland_clipboard_init (ValentWaylandClipboard *self)
++{
++  self->sources = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL,
++                                        (GDestroyNotify)g_bytes_unref);
++}
++
++__attribute__((visibility("default"))) void
++valent_wayland_plugin_register_types (PeasObjectModule *module)
++{
++  peas_object_module_register_extension_type (module, VALENT_TYPE_CLIPBOARD_ADAPTER,
++                                              VALENT_TYPE_WAYLAND_CLIPBOARD);
++}
+--- /dev/null
++++ b/src/plugins/wayland/wayland.gresource.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<gresources>
++  <gresource prefix="/plugins/wayland">
++    <file>wayland.plugin</file>
++  </gresource>
++</gresources>
+--- /dev/null
++++ b/src/plugins/wayland/wayland.plugin
+@@ -0,0 +1,8 @@
++[Plugin]
++Module=wayland
++Name=Wayland Clipboard
++Description=Background clipboard access using ext-data-control
++Icon=edit-paste-symbolic
++Builtin=true
++Embedded=valent_wayland_plugin_register_types
++X-ClipboardAdapterPriority=10

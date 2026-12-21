@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 test "$(dpkg --print-architecture)" = arm64
 cd "${1:?artifact directory required}"
 sha256sum -c SHA256SUMS
@@ -39,3 +40,7 @@ if ldd /usr/bin/valent | grep -q 'not found'; then
   echo "Unresolved runtime library" >&2
   exit 1
 fi
+
+ gresource list /usr/bin/valent | grep -Fx /plugins/wayland/wayland.plugin
+# Exercise the real clipboard protocol with a separate headless compositor.
+bash "$script_dir/test-wayland.sh" "$(pwd)"

@@ -33,7 +33,7 @@ if [[ "$version" != "1.0.0.alpha.50" ]]; then
   exit 1
 fi
 upversion="1.0.0~alpha.50+git${date}.${sha:0:12}"
-debversion="$upversion-1~mobian2"
+debversion="$upversion-1~mobian3"
 
 {
   echo "Valent revision: $sha"
@@ -57,6 +57,7 @@ cat > "$src/debian/changelog" <<CHANGELOG
 valent ($debversion) unstable; urgency=medium
 
   * Build upstream revision $sha for Mobian.
+  * Add native Wayland ext-data-control clipboard adapter.
 
  -- Local Mobian Packaging <packaging@example.invalid>  $(LC_ALL=C date -u -R -d "@$SOURCE_DATE_EPOCH")
 CHANGELOG

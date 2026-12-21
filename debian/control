@@ -28,6 +28,8 @@ Build-Depends:
  libgstreamer1.0-dev (>= 1.16),
  libpipewire-0.3-dev (>= 1.0),
  libpulse-dev,
+ libwayland-dev,
+ wayland-protocols,
  gobject-introspection,
  libgirepository1.0-dev
 Standards-Version: 4.7.0
