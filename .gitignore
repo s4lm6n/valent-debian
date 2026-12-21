@@ -1,0 +1,4 @@
+/dist/
+/valent-build-deps*.deb
+/valent-build-deps*.buildinfo
+/valent-build-deps*.changes

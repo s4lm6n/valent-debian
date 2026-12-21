@@ -1,0 +1,105 @@
+name: Build Valent for Mobian ARM64
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'debian/**'
+      - 'scripts/**'
+      - 'upstream-ref'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: debian:sid
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Bootstrap Debian container
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git build-essential devscripts equivs xz-utils
+          test "$(dpkg --print-architecture)" = arm64
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Debian build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          mk-build-deps --install --remove --tool 'apt-get -y --no-install-recommends' debian/control
+          dpkg-checkbuilddeps
+
+      - name: Build native packages
+        run: bash scripts/build.sh
+
+      - name: Stage candidate for clean-container testing
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-arm64-unverified
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload build diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics
+          path: |
+            dist/build.log
+            dist/build-info.txt
+          if-no-files-found: ignore
+
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: debian:sid
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Bootstrap clean container
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-arm64-unverified
+          path: dist
+
+      - name: Install and test packages
+        run: bash scripts/smoke-test.sh dist
+
+      - name: Upload verified native ARM64 packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: valent-mobian-arm64
+          path: |
+            dist/*.deb
+            dist/SHA256SUMS
+            dist/*.dsc
+            dist/*.tar.*
+            dist/*.changes
+            dist/*.buildinfo
+            dist/build-info.txt
+            dist/build.log
+          if-no-files-found: error
+          retention-days: 30

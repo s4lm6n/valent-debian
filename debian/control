@@ -1,0 +1,88 @@
+Source: valent
+Section: net
+Priority: optional
+Maintainer: Local Mobian Packaging <packaging@example.invalid>
+Rules-Requires-Root: no
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-sequence-gir,
+ meson (>= 1.1),
+ ninja-build,
+ pkgconf,
+ gettext,
+ libglib2.0-dev (>= 2.84),
+ libgnutls28-dev (>= 3.1.3),
+ libjson-glib-dev (>= 1.6),
+ libdex-dev (>= 1.0),
+ libpeas-2-dev (>= 2.0),
+ libportal-dev (>= 0.9),
+ libtracker-sparql-3.0-dev (>= 3.0),
+ libebook1.2-dev (>= 3.48),
+ libphonenumber-dev,
+ libgtk-4-dev (>= 4.15.2),
+ libadwaita-1-dev (>= 1.6),
+ libglycin-2-dev (>= 2.0.1),
+ libportal-gtk4-dev (>= 0.9),
+ libei-dev (>= 1.3),
+ libxkbcommon-dev (>= 1.0),
+ libgstreamer1.0-dev (>= 1.16),
+ libpipewire-0.3-dev (>= 1.0),
+ libpulse-dev,
+ gobject-introspection,
+ libgirepository1.0-dev
+Standards-Version: 4.7.0
+Homepage: https://valent.andyholmes.ca/
+
+Package: valent
+Architecture: any
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+ libvalent-1-0 (= ${binary:Version}),
+ gstreamer1.0-plugins-base,
+ gstreamer1.0-plugins-good
+Recommends:
+ bluez,
+ evolution-data-server,
+ gvfs-backends,
+ xdg-desktop-portal
+Description: connect, control and sync devices using KDE Connect
+ Native GNOME-platform application for sharing files, clipboard data,
+ notifications and other information with paired devices.
+
+Package: libvalent-1-0
+Section: libs
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: Valent core shared library
+ Core implementation of the Valent API and device plugin infrastructure.
+
+Package: libvalent-dev
+Section: libdevel
+Architecture: any
+Depends:
+ ${misc:Depends},
+ libvalent-1-0 (= ${binary:Version}),
+ gir1.2-valent-1 (= ${binary:Version}),
+ libglib2.0-dev (>= 2.84),
+ libjson-glib-dev (>= 1.6),
+ libebook1.2-dev (>= 3.48),
+ libpeas-2-dev (>= 2.0),
+ libtracker-sparql-3.0-dev (>= 3.0),
+ libgnutls28-dev,
+ libdex-dev (>= 1.0),
+ libportal-dev (>= 0.9),
+ pkgconf
+Description: development headers and metadata for Valent
+ C headers, linker symlink, pkg-config metadata and GIR XML for developing
+ against the unstable Valent plugin API.
+
+Package: gir1.2-valent-1
+Section: introspection
+Architecture: any
+Depends:
+ ${gir:Depends},
+ ${misc:Depends},
+ libvalent-1-0 (= ${binary:Version})
+Description: GObject introspection data for Valent
+ Typelib for accessing the Valent 1 namespace using introspection.

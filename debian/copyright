@@ -1,0 +1,16 @@
+Valent is developed by Andy Holmes and other upstream contributors.
+Source: https://github.com/andyholmes/valent
+
+Valent's main code is licensed under GPL-3.0-or-later. Exact copyright and
+licensing for individual files (including artwork and translations) are
+specified in the source tree's SPDX notices, REUSE.toml and LICENSES directory.
+The complete GPL-3 license is available at
+/usr/share/common-licenses/GPL-3.
+
+The bundled libgnome-volume-control subproject is from
+https://gitlab.gnome.org/GNOME/libgnome-volume-control and is distributed
+under the notices and license files in subprojects/gvc. The corresponding
+source is included in the project's source archive, alongside Valent.
+
+The Debian packaging in this repository is GPL-3.0-or-later.
+This is unofficial local packaging, not a Debian archive submission.

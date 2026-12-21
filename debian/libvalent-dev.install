@@ -1,0 +1,4 @@
+usr/include/libvalent-1/
+usr/lib/*/libvalent-1.so
+usr/lib/*/pkgconfig/libvalent-1.pc
+usr/share/gir-1.0/Valent-1.gir

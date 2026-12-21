@@ -1,0 +1,7 @@
+usr/bin/valent
+etc/xdg/autostart/*
+usr/share/applications/*
+usr/share/dbus-1/services/*
+usr/share/icons/*
+usr/share/locale/*
+usr/share/metainfo/*
